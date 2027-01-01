@@ -117,6 +117,26 @@ function toPosixPath(value: string): string {
 }
 
 /**
+ * Anchor one `.dockerignore` line to the context root. Docker matches patterns
+ * against the whole context-relative path — a slash-less `node_modules` is the
+ * root one only, and a leading globstar is what reaches any depth — while the
+ * `ignore` package applies gitignore rules, where the slash-less form matches
+ * at every depth. Patterns that already carry a slash, leading globstars,
+ * comments and `!` negations are passed through unchanged.
+ */
+function anchorDockerignorePattern(line: string): string {
+  const trimmed = line.trim();
+  if (!trimmed || trimmed.startsWith("#")) return line;
+
+  const negated = trimmed.startsWith("!");
+  const pattern = negated ? trimmed.slice(1) : trimmed;
+  if (!pattern || pattern.startsWith("/") || pattern.startsWith("**/")) return line;
+  if (pattern.replace(/\/+$/, "").includes("/")) return line;
+
+  return `${negated ? "!" : ""}/${pattern}`;
+}
+
+/**
  * `.dockerignore` matcher for the build context. `.gitignore` is deliberately
  * NOT read here — the base tree is already git-truth (local: `git ls-files`;
  * clone: a clean checkout), so gitignored output was never included. We only
@@ -125,25 +145,46 @@ function toPosixPath(value: string): string {
  */
 async function loadDockerignoreMatcher(rootPath: string): Promise<IgnoreMatcher | undefined> {
   try {
-    return ignore().add(await readFile(join(rootPath, ".dockerignore"), "utf-8"));
+    const contents = await readFile(join(rootPath, ".dockerignore"), "utf-8");
+    return ignore().add(contents.split(/\r?\n/).map(anchorDockerignorePattern));
   } catch {
     return undefined; // no .dockerignore
   }
 }
 
+/** The build files (`.dockerignore` plus every Dockerfile candidate this config
+ *  can resolve to) and the directories leading to them, in posix form. */
+function buildFilePaths(config: BuildConfig): Set<string> {
+  const paths = new Set<string>([".dockerignore"]);
+
+  const candidates = resolveDockerfileCandidates(config.rootDirectory, config.dockerfilePath);
+
+  for (const candidate of candidates) {
+    const segments = candidate.split("/");
+    for (let depth = 1; depth <= segments.length; depth += 1) {
+      paths.add(segments.slice(0, depth).join("/"));
+    }
+  }
+
+  return paths;
+}
+
 /** Remove everything matching `.dockerignore` from an already-materialized
- *  context tree. No-op when the repo has no `.dockerignore`. */
-async function applyDockerignore(contextDir: string): Promise<void> {
+ *  context tree, except the build files themselves — Docker sends those to the
+ *  builder regardless. No-op when the repo has no `.dockerignore`. */
+async function applyDockerignore(contextDir: string, config: BuildConfig): Promise<void> {
   const matcher = await loadDockerignoreMatcher(contextDir);
   if (!matcher) return;
+
+  const buildFiles = buildFilePaths(config);
 
   const prune = async (currentPath: string): Promise<void> => {
     const entries = await readdir(currentPath, { withFileTypes: true });
     await Promise.all(
       entries.map(async (entry) => {
         const absolutePath = join(currentPath, entry.name);
-        const relativePath = relative(contextDir, absolutePath);
-        if (matcher.ignores(toPosixPath(relativePath))) {
+        const relativePath = toPosixPath(relative(contextDir, absolutePath));
+        if (!buildFiles.has(relativePath) && matcher.ignores(relativePath)) {
           await rm(absolutePath, { recursive: true, force: true });
           return;
         }
@@ -221,6 +262,7 @@ async function cloneGitSource(
   config: BuildConfig,
   targetPath: string,
   onLog?: LogCallback,
+  sameHost = false,
 ): Promise<void> {
   // SSH mode (per-server key / deploy key): clone over git@github.com with a
   // 0600 key + pinned known_hosts in a local temp dir (removed in finally).
@@ -235,13 +277,14 @@ async function cloneGitSource(
   }
 
   // Same assembly the on-server clones use (git-clone.ts), in argv form.
-  // `config.gitAmbient` is deliberately NOT forwarded: it names credentials that
-  // exist on the BUILD SERVER, and this clone runs on the orchestrator standing
-  // in for it — the server's identity is not ours to use.
+  // Host-bound credentials are valid here only for a local-socket build. SSH
+  // and TCP builds must not borrow the orchestrator's identity or helper path.
   const { cloneUrl, env: gitEnv, credArgs } = assembleGitClone({
     repoUrl: config.repoUrl,
     gitToken: config.gitToken,
     ssh: sshMaterial,
+    gitCredentialHelperPath: sameHost ? config.gitCredentialHelperPath : undefined,
+    ambient: sameHost ? config.gitAmbient : undefined,
   });
 
   try {
@@ -312,7 +355,7 @@ export interface ResolvedDockerfile {
  */
 export async function prepareSourceTree(
   config: BuildConfig,
-  opts?: { onLog?: LogCallback },
+  opts?: { onLog?: LogCallback; sameHost?: boolean },
 ): Promise<SourceTree> {
   const contextDir = await mkdtemp(join(tmpdir(), "openship-docker-context-"));
 
@@ -324,12 +367,12 @@ export async function prepareSourceTree(
       // build-log stream. A fresh clone already contains only tracked files, so
       // there's nothing to prune (pruning by name/gitignore would delete tracked
       // source — the exact bug this rewrite removes).
-      await cloneGitSource(config, contextDir, opts?.onLog);
+      await cloneGitSource(config, contextDir, opts?.onLog, opts?.sameHost);
     }
 
     // Docker-only refinement: dockerode tars the context as-is, so honor
     // .dockerignore here. No-op when the repo has none.
-    await applyDockerignore(contextDir);
+    await applyDockerignore(contextDir, config);
 
     return {
       contextDir,
@@ -405,9 +448,9 @@ export async function resolveServiceDockerfile(
  */
 export async function createDockerBuildContext(
   config: BuildConfig,
-  opts?: { requireRepositoryDockerfile?: boolean; onLog?: LogCallback },
+  opts?: { requireRepositoryDockerfile?: boolean; onLog?: LogCallback; sameHost?: boolean },
 ): Promise<DockerBuildContext> {
-  const tree = await prepareSourceTree(config, { onLog: opts?.onLog });
+  const tree = await prepareSourceTree(config, { onLog: opts?.onLog, sameHost: opts?.sameHost });
   try {
     const resolved = await resolveServiceDockerfile(tree.contextDir, config, {
       requireRepositoryDockerfile: opts?.requireRepositoryDockerfile,
